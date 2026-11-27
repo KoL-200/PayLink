@@ -42,6 +42,16 @@ export const listInvoicesQuerySchema = z.object({
     search: z.string().trim().min(1).optional(),
 });
 
+export const markAsPaidSchema = z.object({
+    // checked at request time
+    paidAt: z.coerce
+        .date()
+        .refine((d) => d <= new Date(), 'paidAt cannot be in the future')
+        .optional(),
+    note: z.string().trim().max(50).optional(),
+});
+
 export type CreateInvoiceInput = z.infer<typeof createInvoiceSchema>;
 export type UpdateInvoiceInput = z.infer<typeof updateInvoiceSchema>;
 export type ListInvoicesQuery = z.infer<typeof listInvoicesQuerySchema>;
+export type MarkAsPaidInput = z.infer<typeof markAsPaidSchema>;

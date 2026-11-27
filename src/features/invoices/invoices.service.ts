@@ -1,11 +1,50 @@
-import type { Prisma } from '../../src/generated/prisma/client';
+import type { Prisma, InvoiceStatus } from '../../src/generated/prisma/client';
 import { prisma } from '../../config/prisma';
 import { BadRequestError, ConflictError, NotFoundError } from '../../common/errors';
 import type {
     CreateInvoiceInput,
     UpdateInvoiceInput,
     ListInvoicesQuery,
+    MarkAsPaidInput
 } from './invoices.validation';
+
+import crypto from 'crypto';
+
+const TRANSITIONS: Record<InvoiceStatus, InvoiceStatus[]> = {
+    DRAFT: ['SENT', 'CANCELLED'],
+    SENT: ['PAID', 'CANCELLED'],
+    PENDING: ['PAID', 'CANCELLED'],
+    FAILED: ['CANCELLED'],
+    EXPIRED: ['CANCELLED'],
+    PAID: [],
+    CANCELLED: [],
+};
+
+function assertCanTransition(from: InvoiceStatus, to: InvoiceStatus) {
+    if (!TRANSITIONS[from].includes(to)) {
+        throw new ConflictError(`Cannot move an invoice from ${from} to ${to}`);
+    }
+}
+
+const generateRefrence = () => {
+    `PL-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+
+    // Applies the update only if the status is still what we read
+    // If another request chnaged it first, count is 0 and we refuse
+    async function guardedUpdate(
+        invoiceId: string,
+        fromStatus: InvoiceStatus,
+        data: Prisma.InvoiceUpdateManyMutationInput
+    ) {
+        const { count } = await prisma.invoice.updateMany({
+            where: { id: invoiceId, status: fromStatus, deletedAt: null },
+            data,
+        });
+        if (count === 0) {
+            throw new ConflictError('Invoice was changed by another request. Please retry.');
+        }
+    }
+}
 
 type PaymentMethod = CreateInvoiceInput['paymentMethod'];
 
@@ -165,3 +204,4 @@ export async function updateInvoice(
         include: invoiceInclude,
     });
 }
+
