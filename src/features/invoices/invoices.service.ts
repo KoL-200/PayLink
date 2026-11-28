@@ -26,23 +26,22 @@ function assertCanTransition(from: InvoiceStatus, to: InvoiceStatus) {
     }
 }
 
-const generateRefrence = () => {
+const generateRefrence = () =>
     `PL-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 
-    // Applies the update only if the status is still what we read
-    // If another request chnaged it first, count is 0 and we refuse
-    async function guardedUpdate(
-        invoiceId: string,
-        fromStatus: InvoiceStatus,
-        data: Prisma.InvoiceUpdateManyMutationInput
-    ) {
-        const { count } = await prisma.invoice.updateMany({
-            where: { id: invoiceId, status: fromStatus, deletedAt: null },
-            data,
-        });
-        if (count === 0) {
-            throw new ConflictError('Invoice was changed by another request. Please retry.');
-        }
+// Applies the update only if the status is still what we read
+// If another request chnaged it first, count is 0 and we refuse
+async function guardedUpdate(
+    invoiceId: string,
+    fromStatus: InvoiceStatus,
+    data: Prisma.InvoiceUpdateManyMutationInput
+) {
+    const { count } = await prisma.invoice.updateMany({
+        where: { id: invoiceId, status: fromStatus, deletedAt: null },
+        data,
+    });
+    if (count === 0) {
+        throw new ConflictError('Invoice was changed by another request. Please retry.');
     }
 }
 
@@ -205,3 +204,86 @@ export async function updateInvoice(
     });
 }
 
+export async function sendInvoice(workspaceId: string, invoiceId: string) {
+    const invoice = await findInvoice(workspaceId, invoiceId);
+
+    let paymentRefrence: string | undefined;
+
+    if (invoice.paymentMethod === 'BANK_TRANSFER') {
+        // Guard: `id: undefined` in a prisma filter would match ANY account
+        if (!invoice.bankAccountId) {
+            throw new BadRequestError('Bank transfer has no bank account');
+        }
+
+        // Account may have been deleted since draft was created
+        const account = await prisma.bankAccount.findFirst({
+            where: { id: invoice.bankAccountId, workspaceId, deletedAt: null },
+            select: { id: true }
+        });
+        if (!account) {
+            throw new BadRequestError('The selected bank no longer exits. Pick another another bank.');
+        }
+        paymentRefrence = generateRefrence();
+    }
+    // PROVIDER invoices get their checkout link in the Bachs step.
+
+    await guardedUpdate(invoice.id, 'DRAFT', {
+        status: 'SENT',
+        ...(paymentRefrence ? { paymentRefrence } : {}),
+    });
+
+    return findInvoice(workspaceId, invoiceId)
+}
+
+export async function markAsPaid(workspaceId: string, invoiceId: string, input: MarkAsPaidInput) {
+    const invoice = await findInvoice(workspaceId, invoiceId);
+
+    if (invoice.paymentMethod !== 'BANK_TRANSFER') {
+        throw new BadRequestError('Provider invoices are marked as paid automatically');
+    }
+    assertCanTransition(invoice.status, 'PAID');
+
+    const paidAt = input.paidAt ?? new Date();
+
+    await prisma.$transaction(async (tx) => {
+        const { count } = await tx.invoice.updateMany({
+            where: { id: invoice.id, status: invoice.status, deletedAt: null },
+            data: { status: 'PAID', paidAt, ...(input.note !== undefined ? { paidNote: input.note } : {}) },
+        });
+        if (count === 0) {
+            throw new ConflictError('Invoice was chnaged by another request. Please retry.')
+        }
+
+        await tx.payment.create({
+            data: {
+                invoiceId: invoice.id,
+                amount: invoice.amount,
+                currency: invoice.currency,
+                status: 'SUCCESS',
+                provider: 'MANUAL',
+                providerRef: invoice.paymentReference ?? `MANUAL-${invoice.id}`,
+                paidAt
+            },
+        });
+    });
+
+    return findInvoice(workspaceId, invoiceId);
+}
+
+export async function cancelInvoice(workspaceId: string, invoiceId: string) {
+    const invoice = await findInvoice(workspaceId, invoiceId);
+    assertCanTransition(invoice.status, 'CANCELLED');
+
+    await guardedUpdate(invoice.id, invoice.status, { status: 'CANCELLED' });
+    return findInvoice(workspaceId, invoiceId);
+}
+
+export async function deleteInvoice(workspaceId: string, invoiceId: string) {
+    const invoice = await findInvoice(workspaceId, invoiceId);
+
+    if (invoice.status !== 'DRAFT' && invoice.status !== 'CANCELLED') {
+        throw new ConflictError('Only draft or cancelled invoices can be deleted');
+    }
+
+    await guardedUpdate(invoice.id, invoice.status, { deletedAt: new Date() });
+}
