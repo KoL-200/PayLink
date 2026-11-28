@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { getParam } from '../../common/utils/params';
 import * as service from './invoices.service';
 import type { ListInvoicesQuery } from './invoices.validation';
+import { success } from 'zod';
 
 export async function createInvoice(req: Request, res: Response) {
     const data = await service.createInvoice(getParam(req, 'workspaceId'), req.body);
@@ -21,5 +22,25 @@ export async function get(req: Request, res: Response) {
 
 export async function update(req: Request, res: Response) {
     const data = await service.updateInvoice(req.workspace!.id, getParam(req, 'invoiceId'), req.body);
+    res.json({ success: true, data });
+}
+
+export async function send(req: Request, res: Response) {
+    const data = await service.sendInvoice(req.workspace!.id, getParam(req, 'invoiceId'));
+    res.json({ success: true, data });
+}
+
+export async function markAsPaid(req: Request, res: Response) {
+    const data = await service.markAsPaid(req.workspace!.id, getParam(req, 'invoiceId'), req.body);
+    res.json({ success: true, data });
+}
+
+export async function cancel(req: Request, res: Response) {
+    const data = await service.cancelInvoice(req.workspace!.id, getParam(req, 'invoiceId'));
+    res.json({ success: true, data });
+}
+
+export async function remove(req: Request, res: Response) {
+    const data = await service.deleteInvoice(req.workspace!.id, getParam(req, 'invoiceId'));
     res.json({ success: true, data });
 }
