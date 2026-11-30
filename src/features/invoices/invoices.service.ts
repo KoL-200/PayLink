@@ -9,6 +9,8 @@ import type {
 } from './invoices.validation';
 
 import crypto from 'crypto';
+import { env } from '../../config/env';
+import { title } from 'process';
 
 const TRANSITIONS: Record<InvoiceStatus, InvoiceStatus[]> = {
     DRAFT: ['SENT', 'CANCELLED'],
@@ -287,4 +289,60 @@ export async function deleteInvoice(workspaceId: string, invoiceId: string) {
     }
 
     await guardedUpdate(invoice.id, invoice.status, { deletedAt: new Date() });
+}
+
+export const buildInvoiceUrl = (token: string | null) =>
+    token ? `${env.APP_BASE_URL}/i/${token}` : null;
+
+export async function getPublicInvcoice(token: string) {
+    const invoice = await prisma.invoice.findFirst({
+        where: { publicToken: token, deletedAt: null },
+        select: {
+            number: true,
+            title: true,
+            description: true,
+            amount: true,
+            currency: true,
+            dueDate: true,
+            status: true,
+            paidAt: true,
+            paymentMethod: true,
+            paymentReference: true,
+            paymentLink: true,
+            workspace: { select: { name: true } },
+            customer: { select: { name: true } },
+            bankAccount: {
+                select: { bankName: true, accountName: true, accountNumber: true },
+            },
+        },
+    });
+
+    if (!invoice) throw new NotFoundError('Invoice not found');
+
+    const payable = invoice.status === 'SENT' || invoice.status === 'PENDING';
+    const isOverdue = payable && invoice.dueDate !== null && (invoice.dueDate as Date) < new Date();
+
+    const payment = !payable
+        ? null
+        : invoice.paymentMethod === 'BANK_TRANSFER'
+            ? {
+                method: 'BANK_TRANSFER' as const,
+                bankAccount: invoice.bankAccount,
+                refrence: invoice.paymentReference
+            }
+            : { method: 'PROVIDER' as const, checkoutUrl: invoice.paymentLink };
+    return {
+        number: invoice.number,
+        title: invoice.title,
+        description: invoice.description,
+        amount: invoice.amount,
+        currency: invoice.currency,
+        dueDate: invoice.dueDate,
+        status: invoice.status,
+        paidAt: invoice.paidAt,
+        isOverdue,
+        issuer: invoice.workspace.name,
+        billedTo: invoice.customer?.name ?? null,
+        payment,
+    };
 }
