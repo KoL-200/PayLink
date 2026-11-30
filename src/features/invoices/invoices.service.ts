@@ -229,6 +229,7 @@ export async function sendInvoice(workspaceId: string, invoiceId: string) {
 
     await guardedUpdate(invoice.id, 'DRAFT', {
         status: 'SENT',
+        publicToken: crypto.randomBytes(16).toString('base64url'),
         ...(paymentRefrence ? { paymentRefrence } : {}),
     });
 
