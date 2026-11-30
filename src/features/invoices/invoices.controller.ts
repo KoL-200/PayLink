@@ -44,3 +44,10 @@ export async function remove(req: Request, res: Response) {
     const data = await service.deleteInvoice(req.workspace!.id, getParam(req, 'invoiceId'));
     res.json({ success: true, data });
 }
+
+export async function getPublic(req: Request, res: Response) {
+    const data = await service.getPublicInvcoice(getParam(req, 'token'));
+    res
+        .set({ 'Cache-Control': 'no-store', 'X-Roborts-Tag': 'noindex' })
+        .json({ success: true, data });
+}
