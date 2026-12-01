@@ -39,6 +39,7 @@ enum PaymentStatus {
 
 enum PaymentProvider {
     BACHS
+    MANUAL
 }
 
 // MODEL
@@ -144,6 +145,8 @@ model Invoice {
     deletedAt DateTime?
     createdAt DateTime  @default(now())
     updatedAt DateTime  @updatedAt
+
+    publicToken String? @unique
 
     @@unique([workspaceId, number])
     @@index([workspaceId, status])

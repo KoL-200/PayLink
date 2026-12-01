@@ -1,11 +1,51 @@
-import type { Prisma } from '../../src/generated/prisma/client';
+import type { Prisma, InvoiceStatus } from '../../src/generated/prisma/client';
 import { prisma } from '../../config/prisma';
 import { BadRequestError, ConflictError, NotFoundError } from '../../common/errors';
 import type {
     CreateInvoiceInput,
     UpdateInvoiceInput,
     ListInvoicesQuery,
+    MarkAsPaidInput
 } from './invoices.validation';
+
+import crypto from 'crypto';
+import { env } from '../../config/env';
+import { title } from 'process';
+
+const TRANSITIONS: Record<InvoiceStatus, InvoiceStatus[]> = {
+    DRAFT: ['SENT', 'CANCELLED'],
+    SENT: ['PAID', 'CANCELLED'],
+    PENDING: ['PAID', 'CANCELLED'],
+    FAILED: ['CANCELLED'],
+    EXPIRED: ['CANCELLED'],
+    PAID: [],
+    CANCELLED: [],
+};
+
+function assertCanTransition(from: InvoiceStatus, to: InvoiceStatus) {
+    if (!TRANSITIONS[from].includes(to)) {
+        throw new ConflictError(`Cannot move an invoice from ${from} to ${to}`);
+    }
+}
+
+const generateRefrence = () =>
+    `PL-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+
+// Applies the update only if the status is still what we read
+// If another request chnaged it first, count is 0 and we refuse
+async function guardedUpdate(
+    invoiceId: string,
+    fromStatus: InvoiceStatus,
+    data: Prisma.InvoiceUpdateManyMutationInput
+) {
+    const { count } = await prisma.invoice.updateMany({
+        where: { id: invoiceId, status: fromStatus, deletedAt: null },
+        data,
+    });
+    if (count === 0) {
+        throw new ConflictError('Invoice was changed by another request. Please retry.');
+    }
+}
 
 type PaymentMethod = CreateInvoiceInput['paymentMethod'];
 
@@ -164,4 +204,145 @@ export async function updateInvoice(
         },
         include: invoiceInclude,
     });
+}
+
+export async function sendInvoice(workspaceId: string, invoiceId: string) {
+    const invoice = await findInvoice(workspaceId, invoiceId);
+
+    let paymentRefrence: string | undefined;
+
+    if (invoice.paymentMethod === 'BANK_TRANSFER') {
+        // Guard: `id: undefined` in a prisma filter would match ANY account
+        if (!invoice.bankAccountId) {
+            throw new BadRequestError('Bank transfer has no bank account');
+        }
+
+        // Account may have been deleted since draft was created
+        const account = await prisma.bankAccount.findFirst({
+            where: { id: invoice.bankAccountId, workspaceId, deletedAt: null },
+            select: { id: true }
+        });
+        if (!account) {
+            throw new BadRequestError('The selected bank no longer exits. Pick another another bank.');
+        }
+        paymentRefrence = generateRefrence();
+    }
+    // PROVIDER invoices get their checkout link in the Bachs step.
+
+    await guardedUpdate(invoice.id, 'DRAFT', {
+        status: 'SENT',
+        publicToken: crypto.randomBytes(16).toString('base64url'),
+        ...(paymentRefrence ? { paymentRefrence } : {}),
+    });
+
+    return findInvoice(workspaceId, invoiceId)
+}
+
+export async function markAsPaid(workspaceId: string, invoiceId: string, input: MarkAsPaidInput) {
+    const invoice = await findInvoice(workspaceId, invoiceId);
+
+    if (invoice.paymentMethod !== 'BANK_TRANSFER') {
+        throw new BadRequestError('Provider invoices are marked as paid automatically');
+    }
+    assertCanTransition(invoice.status, 'PAID');
+
+    const paidAt = input.paidAt ?? new Date();
+
+    await prisma.$transaction(async (tx) => {
+        const { count } = await tx.invoice.updateMany({
+            where: { id: invoice.id, status: invoice.status, deletedAt: null },
+            data: { status: 'PAID', paidAt, ...(input.note !== undefined ? { paidNote: input.note } : {}) },
+        });
+        if (count === 0) {
+            throw new ConflictError('Invoice was chnaged by another request. Please retry.')
+        }
+
+        await tx.payment.create({
+            data: {
+                invoiceId: invoice.id,
+                amount: invoice.amount,
+                currency: invoice.currency,
+                status: 'SUCCESS',
+                provider: 'MANUAL',
+                providerRef: invoice.paymentReference ?? `MANUAL-${invoice.id}`,
+                paidAt
+            },
+        });
+    });
+
+    return findInvoice(workspaceId, invoiceId);
+}
+
+export async function cancelInvoice(workspaceId: string, invoiceId: string) {
+    const invoice = await findInvoice(workspaceId, invoiceId);
+    assertCanTransition(invoice.status, 'CANCELLED');
+
+    await guardedUpdate(invoice.id, invoice.status, { status: 'CANCELLED' });
+    return findInvoice(workspaceId, invoiceId);
+}
+
+export async function deleteInvoice(workspaceId: string, invoiceId: string) {
+    const invoice = await findInvoice(workspaceId, invoiceId);
+
+    if (invoice.status !== 'DRAFT' && invoice.status !== 'CANCELLED') {
+        throw new ConflictError('Only draft or cancelled invoices can be deleted');
+    }
+
+    await guardedUpdate(invoice.id, invoice.status, { deletedAt: new Date() });
+}
+
+export const buildInvoiceUrl = (token: string | null) =>
+    token ? `${env.APP_BASE_URL}/i/${token}` : null;
+
+export async function getPublicInvcoice(token: string) {
+    const invoice = await prisma.invoice.findFirst({
+        where: { publicToken: token, deletedAt: null },
+        select: {
+            number: true,
+            title: true,
+            description: true,
+            amount: true,
+            currency: true,
+            dueDate: true,
+            status: true,
+            paidAt: true,
+            paymentMethod: true,
+            paymentReference: true,
+            paymentLink: true,
+            workspace: { select: { name: true } },
+            customer: { select: { name: true } },
+            bankAccount: {
+                select: { bankName: true, accountName: true, accountNumber: true },
+            },
+        },
+    });
+
+    if (!invoice) throw new NotFoundError('Invoice not found');
+
+    const payable = invoice.status === 'SENT' || invoice.status === 'PENDING';
+    const isOverdue = payable && invoice.dueDate !== null && (invoice.dueDate as Date) < new Date();
+
+    const payment = !payable
+        ? null
+        : invoice.paymentMethod === 'BANK_TRANSFER'
+            ? {
+                method: 'BANK_TRANSFER' as const,
+                bankAccount: invoice.bankAccount,
+                refrence: invoice.paymentReference
+            }
+            : { method: 'PROVIDER' as const, checkoutUrl: invoice.paymentLink };
+    return {
+        number: invoice.number,
+        title: invoice.title,
+        description: invoice.description,
+        amount: invoice.amount,
+        currency: invoice.currency,
+        dueDate: invoice.dueDate,
+        status: invoice.status,
+        paidAt: invoice.paidAt,
+        isOverdue,
+        issuer: invoice.workspace.name,
+        billedTo: invoice.customer?.name ?? null,
+        payment,
+    };
 }
