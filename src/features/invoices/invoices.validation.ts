@@ -17,7 +17,7 @@ const fields = {
     description: z.string().trim().max(2000).optional(),
     amount: money,
     currency: z.string().trim().toUpperCase().length(3),
-    duedate: z.coerce.date().optional(),
+    dueDate: z.coerce.date().optional(),
     paymentMethod: z.enum(['PROVIDER', 'BANK_TRANSFER']),
     bankAccountId: z.string().min(1).optional(),
 };
