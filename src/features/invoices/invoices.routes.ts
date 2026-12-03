@@ -14,7 +14,8 @@ router.post('/', manage, validate(createInvoiceSchema), controller.createInvoice
 router.get('/', requireWorkspaceAccess(), validate(listInvoicesQuerySchema, 'query'), controller.list);
 router.get('/:invoiceId', requireWorkspaceAccess(), controller.get);
 router.patch('/:invoiceId', manage, validate(updateInvoiceSchema), controller.update);
-router.post('/invoiceId/send', manage, controller.send);
+router.post('/:invoiceId/send', manage, controller.send);
+router.post('/:invoiceId/start-payment', manage, controller.startPayment);
 router.post('/:invoiceId/mark-as-paid', manage, validate(markAsPaidSchema), controller.markAsPaid);
 router.post('/:invoiceId/cancel', manage, controller.cancel);
 router.delete('/:invoiceId', manage, controller.remove);

@@ -2,7 +2,6 @@ import { Request, Response } from 'express';
 import { getParam } from '../../common/utils/params';
 import * as service from './invoices.service';
 import type { ListInvoicesQuery } from './invoices.validation';
-import { success } from 'zod';
 
 export async function createInvoice(req: Request, res: Response) {
     const data = await service.createInvoice(getParam(req, 'workspaceId'), req.body);
@@ -30,6 +29,11 @@ export async function send(req: Request, res: Response) {
     res.json({ success: true, data });
 }
 
+export async function startPayment(req: Request, res: Response) {
+    const data = await service.startProviderPayment(req.workspace!.id, getParam(req, 'invoiceId'));
+    res.json({ success: true, data });
+}
+
 export async function markAsPaid(req: Request, res: Response) {
     const data = await service.markAsPaid(req.workspace!.id, getParam(req, 'invoiceId'), req.body);
     res.json({ success: true, data });
@@ -43,4 +47,11 @@ export async function cancel(req: Request, res: Response) {
 export async function remove(req: Request, res: Response) {
     const data = await service.deleteInvoice(req.workspace!.id, getParam(req, 'invoiceId'));
     res.json({ success: true, data });
+}
+
+export async function getPublic(req: Request, res: Response) {
+    const data = await service.getPublicInvcoice(getParam(req, 'token'));
+    res
+        .set({ 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' })
+        .json({ success: true, data });
 }

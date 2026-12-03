@@ -17,7 +17,7 @@ import { customerRoutes } from './features/customers';
 import { bankAccountRoutes } from './features/bank-accounts';
 
 // invoices
-import { invoiceRoutes } from './features/invoices';
+import { invoiceRoutes, publicInvoiceRoutes } from './features/invoices';
 
 const app: Express = express();
 
@@ -41,6 +41,7 @@ app.use('/workspaces', workspaceRoutes);
 app.use('/workspaces/:id/customers', customerRoutes);
 app.use('/workspaces/:id/bank-accounts', bankAccountRoutes);
 app.use('/workspaces/:id/invoices', invoiceRoutes);
+app.use('/public/invoice', publicInvoiceRoutes);
 
 app.use(notFoundHandler);
 app.use(errorHandler);
