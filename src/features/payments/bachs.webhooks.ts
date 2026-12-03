@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { env } from '../../config/env';
 import { prisma } from '../../config/prisma';
 import { BadRequestError, UnauthorizedError } from '../../common/errors';
+import { amountsEqual } from '../../common/utils/money';
 
 type BachsEvent = {
   id: string;
@@ -60,12 +61,7 @@ export async function handleBachsWebhook(rawBody: Buffer, headers: Record<string
   const event = JSON.parse(rawBody.toString('utf8')) as BachsEvent;
   if (!event?.id || !event?.type) throw new BadRequestError('Invalid webhook payload');
 
-  const existing = await prisma.webhookEvent.findUnique({
-    where: { provider_eventId: { provider: 'BACHS', eventId: event.id } },
-  });
-  if (existing?.processed) return { received: true, duplicate: true };
-
-  await prisma.webhookEvent.upsert({
+  const record = await prisma.webhookEvent.upsert({
     where: { provider_eventId: { provider: 'BACHS', eventId: event.id } },
     update: { eventType: event.type, payload: event as unknown as object },
     create: {
@@ -76,15 +72,27 @@ export async function handleBachsWebhook(rawBody: Buffer, headers: Record<string
       processed: false,
     },
   });
+  if (record.processed) return { received: true, duplicate: true };
 
-  if (event.type === 'collection.succeeded' || event.type === 'checkout.completed') {
-    await handlePaymentSuccess(event);
-  }
-
-  await prisma.webhookEvent.update({
-    where: { provider_eventId: { provider: 'BACHS', eventId: event.id } },
+  // Claim event for processing; concurrent deliveries will no-op if already claimed/processed.
+  const claim = await prisma.webhookEvent.updateMany({
+    where: { id: record.id, processed: false },
     data: { processed: true },
   });
+  if (claim.count === 0) return { received: true, duplicate: true };
+
+  try {
+    if (event.type === 'collection.succeeded' || event.type === 'checkout.completed') {
+      await handlePaymentSuccess(event);
+    }
+  } catch (err) {
+    // Allow retry for failed processing; handler logic should remain idempotent.
+    await prisma.webhookEvent.update({
+      where: { id: record.id },
+      data: { processed: false },
+    }).catch(() => undefined);
+    throw err;
+  }
 
   return { received: true };
 }
@@ -114,7 +122,7 @@ async function handlePaymentSuccess(event: BachsEvent) {
   if (!invoice) return;
 
   if (invoice.status === 'PAID' || invoice.status === 'CANCELLED') return;
-  if (amount && String(invoice.amount) !== amount) return;
+  if (amount && !amountsEqual(String(invoice.amount), amount)) return;
   if (currency && invoice.currency !== currency) return;
 
   const paidAt = new Date();
