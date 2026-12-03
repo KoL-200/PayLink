@@ -4,13 +4,13 @@ import * as service from './invoices.service';
 import type { ListInvoicesQuery } from './invoices.validation';
 
 export async function createInvoice(req: Request, res: Response) {
-    const data = await service.createInvoice(getParam(req, 'workspaceId'), req.body);
+    const data = await service.createInvoice(req.workspace!.id, req.body);
     res.status(201).json({ success: true, data });
 }
 
 export async function list(req: Request, res: Response) {
     const query = res.locals.query as ListInvoicesQuery;
-    const { items, meta } = await service.listInvoices(getParam(req, 'workspaceId'), query);
+    const { items, meta } = await service.listInvoices(req.workspace!.id, query);
     res.json({ success: true, data: items, meta });
 }
 
@@ -50,7 +50,7 @@ export async function remove(req: Request, res: Response) {
 }
 
 export async function getPublic(req: Request, res: Response) {
-    const data = await service.getPublicInvcoice(getParam(req, 'token'));
+    const data = await service.getPublicInvoice(getParam(req, 'token'));
     res
         .set({ 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' })
         .json({ success: true, data });

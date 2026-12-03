@@ -11,6 +11,7 @@ import type {
 import crypto from 'crypto';
 import { env } from '../../config/env';
 import { createCheckoutSession } from '../payments/bachs.client';
+import { amountsEqual } from '../../common/utils/money';
 
 const TRANSITIONS: Record<InvoiceStatus, InvoiceStatus[]> = {
     DRAFT: ['SENT', 'CANCELLED'],
@@ -240,7 +241,7 @@ export async function sendInvoice(workspaceId: string, invoiceId: string) {
 
     await guardedUpdate(invoice.id, 'DRAFT', {
         status: 'SENT',
-        publicToken: crypto.randomBytes(16).toString('base64url'),
+        publicToken: invoice.publicToken ?? crypto.randomBytes(16).toString('base64url'),
         ...(paymentReference ? { paymentReference } : {}),
     });
 
@@ -255,6 +256,18 @@ export async function startProviderPayment(workspaceId: string, invoiceId: strin
     }
     if (invoice.status === 'PAID' || invoice.status === 'CANCELLED') {
         throw new ConflictError(`Cannot start payment for a ${invoice.status} invoice`);
+    }
+
+    // Reuse existing checkout link when one was already created for this invoice.
+    if (invoice.provider === 'BACHS' && invoice.providerRef && invoice.paymentLink) {
+        if (invoice.status === 'DRAFT') {
+            await guardedUpdate(invoice.id, 'DRAFT', {
+                status: 'SENT',
+                publicToken: invoice.publicToken ?? crypto.randomBytes(16).toString('base64url'),
+            });
+            return findInvoice(workspaceId, invoiceId);
+        }
+        return invoice;
     }
 
     const publicToken = invoice.publicToken ?? crypto.randomBytes(16).toString('base64url');
@@ -277,16 +290,25 @@ export async function startProviderPayment(workspaceId: string, invoiceId: strin
         idempotencyKey: `invoice-${invoice.id}-checkout`,
     });
 
-    await prisma.invoice.update({
-        where: { id: invoice.id },
+    const { count } = await prisma.invoice.updateMany({
+        where: {
+            id: invoice.id,
+            workspaceId,
+            deletedAt: null,
+            status: { in: ['DRAFT', 'SENT', 'PENDING', 'FAILED'] },
+        },
         data: {
             provider: 'BACHS',
             providerRef: session.checkout_id,
             paymentLink: session.checkout_url,
             publicToken,
-            ...(invoice.status === 'DRAFT' ? { status: 'SENT' } : {}),
+            status: 'SENT',
         },
     });
+
+    if (count === 0) {
+        throw new ConflictError('Invoice was changed by another request. Please retry.');
+    }
 
     return findInvoice(workspaceId, invoiceId);
 }
@@ -344,7 +366,7 @@ export async function deleteInvoice(workspaceId: string, invoiceId: string) {
     await guardedUpdate(invoice.id, invoice.status, { deletedAt: new Date() });
 }
 
-export async function getPublicInvcoice(token: string) {
+export async function getPublicInvoice(token: string) {
     const invoice = await prisma.invoice.findFirst({
         where: { publicToken: token, deletedAt: null },
         select: {
