@@ -22,6 +22,9 @@ import { invoiceRoutes, publicInvoiceRoutes } from './features/invoices';
 // payments/webhooks
 import { bachsWebhookRouter } from './features/payments/payments.routes';
 
+// dashboard
+import { dashboardRoutes } from './features/dashboard';
+
 const app: Express = express();
 
 app.use(helmet());
@@ -46,6 +49,7 @@ app.use('/workspaces/:id/customers', customerRoutes);
 app.use('/workspaces/:id/bank-accounts', bankAccountRoutes);
 app.use('/workspaces/:id/invoices', invoiceRoutes);
 app.use('/public/invoices', publicInvoiceRoutes);
+app.use('/workspaces/:id', dashboardRoutes);
 
 app.use(notFoundHandler);
 app.use(errorHandler);
