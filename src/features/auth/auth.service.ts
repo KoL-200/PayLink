@@ -8,6 +8,7 @@ import {
     hashToken,
 } from '../../common/utils/tokens';
 import type { RegisterInput, LoginInput } from './auth.validation';
+import { isPrismaError } from "../../common/utils/prisma-errors";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -34,13 +35,18 @@ export async function register(input: RegisterInput) {
     const exiting = await prisma.user.findUnique({ where: { email: input.email } });
     if (exiting) throw new ConflictError('Email already registered');
 
-    const user = await prisma.user.create({
-        data: {
-            email: input.email,
-            password: await hashPassword(input.password),
-            name: input.name || null,
-        },
-    });
+    const user = await prisma.user
+        .create({
+            data: {
+                email: input.email,
+                password: await hashPassword(input.password),
+                name: input.name || null,
+            },
+        })
+        .catch((err: unknown) => {
+            if (isPrismaError(err, 'P2002')) throw new ConflictError('Email already registered');
+            throw err;
+        });
 
     return { user: toPublicUser(user), ...(await issueTokens(user.id)) };
 }
