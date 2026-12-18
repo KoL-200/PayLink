@@ -11,6 +11,9 @@ const envSchema = z.object({
     BACHS_API_URL: z.string().url().default('https://sandbox-api.bachs.io'),
     BACHS_SECRET_KEY: z.string().min(1).optional(),
     BACHS_WEBHOOK_SECRET: z.string().min(1).optional(),
+    REDIS_URL: z.string().min(1).optional(),
+    RESEND_API_KEY: z.string().optional(),
+    EMAIL_FROM: z.string().default('PayLink <onboarding@resend.dev>'),
 });
 
 const parsed = envSchema.safeParse(process.env);
