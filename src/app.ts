@@ -10,10 +10,26 @@ import { authRoutes } from './features/auth';
 // workspaces
 import { workspaceRoutes } from './features/workspaces';
 
+// customers
+import { customerRoutes } from './features/customers';
+
+// bank-accounts
+import { bankAccountRoutes } from './features/bank-accounts';
+
+// invoices
+import { invoiceRoutes, publicInvoiceRoutes } from './features/invoices';
+
+// payments/webhooks
+import { bachsWebhookRouter } from './features/payments/payments.routes';
+
+// dashboard
+import { dashboardRoutes } from './features/dashboard';
+
 const app: Express = express();
 
 app.use(helmet());
 app.use(cors());
+app.use('/webhooks', bachsWebhookRouter);
 app.use(express.json());
 
 app.get('/health', (_req, res) => {
@@ -28,7 +44,12 @@ app.get('/health/db', async (_req, res) => {
 
 // other routes will be mounted
 app.use('/auth', authRoutes);
-app.use('/workspace', workspaceRoutes);
+app.use('/workspaces', workspaceRoutes);
+app.use('/workspaces/:id/customers', customerRoutes);
+app.use('/workspaces/:id/bank-accounts', bankAccountRoutes);
+app.use('/workspaces/:id/invoices', invoiceRoutes);
+app.use('/public/invoices', publicInvoiceRoutes);
+app.use('/workspaces/:id', dashboardRoutes);
 
 app.use(notFoundHandler);
 app.use(errorHandler);
