@@ -17,7 +17,7 @@ const fields = {
     description: z.string().trim().max(2000).optional(),
     amount: money,
     currency: z.string().trim().toUpperCase().length(3),
-    duedate: z.coerce.date().optional(),
+    dueDate: z.coerce.date().optional(),
     paymentMethod: z.enum(['PROVIDER', 'BANK_TRANSFER']),
     bankAccountId: z.string().min(1).optional(),
 };
@@ -42,6 +42,16 @@ export const listInvoicesQuerySchema = z.object({
     search: z.string().trim().min(1).optional(),
 });
 
+export const markAsPaidSchema = z.object({
+    // checked at request time
+    paidAt: z.coerce
+        .date()
+        .refine((d) => d <= new Date(), 'paidAt cannot be in the future')
+        .optional(),
+    note: z.string().trim().max(50).optional(),
+});
+
 export type CreateInvoiceInput = z.infer<typeof createInvoiceSchema>;
 export type UpdateInvoiceInput = z.infer<typeof updateInvoiceSchema>;
 export type ListInvoicesQuery = z.infer<typeof listInvoicesQuerySchema>;
+export type MarkAsPaidInput = z.infer<typeof markAsPaidSchema>;
