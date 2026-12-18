@@ -30,11 +30,25 @@ async function bachsRequest<T>(path: string, init: RequestInit & { idempotencyKe
 
   const res = await fetch(`${env.BACHS_API_URL}${path}`, { ...init, headers });
   const text = await res.text();
-  const data = text ? (JSON.parse(text) as Json) : null;
+  let data: Json | null = null;
+  if (text) {
+    try {
+      data = JSON.parse(text) as Json;
+    } catch {
+      data = null;
+    }
+  }
 
   if (!res.ok) {
-    const detail = (data?.detail as string | undefined) ?? `Bachs request failed (${res.status})`;
-    throw new BadRequestError(detail, data ?? undefined);
+    const detail =
+      (data?.detail as string | undefined) ??
+      (text && !data ? text.slice(0, 300) : undefined) ??
+      `Bachs request failed (${res.status})`;
+    throw new BadRequestError(detail, data ?? text ?? undefined);
+  }
+
+  if (data === null) {
+    throw new BadRequestError(`Invalid JSON response from Bachs (${res.status})`, text || undefined);
   }
   return data as T;
 }

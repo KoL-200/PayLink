@@ -11,6 +11,40 @@ import type {
 import crypto from 'crypto';
 import { env } from '../../config/env';
 import { createCheckoutSession } from '../payments/bachs.client';
+import { emailQueue } from '../../jobs/queues';
+
+async function queueInvoiceSentEmail(invoiceId: string) {
+    if (!emailQueue) return;
+
+    const jobId = `invoice-sent-${invoiceId}`;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+        const existing = await emailQueue.getJob(jobId);
+        if (existing) {
+            const state = await existing.getState().catch(() => null);
+            if (state && ['completed', 'failed'].includes(state)) {
+                await existing.remove().catch(() => undefined);
+            } else {
+                return; // already queued/active/delayed/waiting
+            }
+        }
+
+        await Promise.race([
+            emailQueue.add('invoice-sent', { invoiceId }, { jobId }),
+            new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error('Timed out queueing invoice email')), 3000);
+            }),
+        ]);
+    } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (message.includes('Job is already waiting') || message.includes('already exists')) return;
+        // The invoice state is already committed. Don't fail the request over email queue issues.
+        console.error('Could not queue invoice email', err);
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
+}
+
 
 const TRANSITIONS: Record<InvoiceStatus, InvoiceStatus[]> = {
     DRAFT: ['SENT', 'CANCELLED'],
@@ -218,6 +252,20 @@ export async function updateInvoice(
 export async function sendInvoice(workspaceId: string, invoiceId: string) {
     const invoice = await findInvoice(workspaceId, invoiceId);
 
+    if (invoice.status !== 'DRAFT') {
+        // Recovery/idempotency path: if already sent, allow re-queueing email when eligible.
+        if (['SENT', 'PENDING'].includes(invoice.status)) {
+            const shouldQueueNow =
+                !!invoice.customer?.email &&
+                (invoice.paymentMethod === 'BANK_TRANSFER' ||
+                    (invoice.paymentMethod === 'PROVIDER' && !!invoice.paymentLink));
+
+            if (shouldQueueNow) await queueInvoiceSentEmail(invoice.id);
+            return invoice;
+        }
+        throw new ConflictError('Only draft invoices can be sent');
+    }
+
     let paymentReference: string | undefined;
 
     if (invoice.paymentMethod === 'BANK_TRANSFER') {
@@ -240,11 +288,18 @@ export async function sendInvoice(workspaceId: string, invoiceId: string) {
 
     await guardedUpdate(invoice.id, 'DRAFT', {
         status: 'SENT',
-        publicToken: crypto.randomBytes(16).toString('base64url'),
+        publicToken: invoice.publicToken ?? crypto.randomBytes(16).toString('base64url'),
         ...(paymentReference ? { paymentReference } : {}),
     });
 
-    return findInvoice(workspaceId, invoiceId)
+    const sent = await findInvoice(workspaceId, invoiceId);
+
+    // Bank transfer is ready to notify now. Provider invoices are emailed once a payment link exists.
+    if (sent.customer?.email && sent.paymentMethod === 'BANK_TRANSFER') {
+        await queueInvoiceSentEmail(invoice.id);
+    }
+
+    return sent;
 }
 
 export async function startProviderPayment(workspaceId: string, invoiceId: string) {
@@ -255,6 +310,23 @@ export async function startProviderPayment(workspaceId: string, invoiceId: strin
     }
     if (invoice.status === 'PAID' || invoice.status === 'CANCELLED') {
         throw new ConflictError(`Cannot start payment for a ${invoice.status} invoice`);
+    }
+
+    // Reuse existing checkout link when one was already created for this invoice.
+    if (invoice.provider === 'BACHS' && invoice.providerRef && invoice.paymentLink) {
+        let current = invoice;
+        if (invoice.status === 'DRAFT') {
+            await guardedUpdate(invoice.id, 'DRAFT', {
+                status: 'SENT',
+                publicToken: invoice.publicToken ?? crypto.randomBytes(16).toString('base64url'),
+            });
+            current = await findInvoice(workspaceId, invoiceId);
+        }
+
+        if (current.customer?.email && ['SENT', 'PENDING'].includes(current.status)) {
+            await queueInvoiceSentEmail(current.id);
+        }
+        return current;
     }
 
     const publicToken = invoice.publicToken ?? crypto.randomBytes(16).toString('base64url');
@@ -277,18 +349,31 @@ export async function startProviderPayment(workspaceId: string, invoiceId: strin
         idempotencyKey: `invoice-${invoice.id}-checkout`,
     });
 
-    await prisma.invoice.update({
-        where: { id: invoice.id },
+    const { count } = await prisma.invoice.updateMany({
+        where: {
+            id: invoice.id,
+            workspaceId,
+            deletedAt: null,
+            status: { in: ['DRAFT', 'SENT', 'PENDING', 'FAILED'] },
+        },
         data: {
             provider: 'BACHS',
             providerRef: session.checkout_id,
             paymentLink: session.checkout_url,
             publicToken,
-            ...(invoice.status === 'DRAFT' ? { status: 'SENT' } : {}),
+            status: 'SENT',
         },
     });
 
-    return findInvoice(workspaceId, invoiceId);
+    if (count === 0) {
+        throw new ConflictError('Invoice was changed by another request. Please retry.');
+    }
+
+    const updated = await findInvoice(workspaceId, invoiceId);
+    if (updated.customer?.email) {
+        await queueInvoiceSentEmail(updated.id);
+    }
+    return updated;
 }
 
 export async function markAsPaid(workspaceId: string, invoiceId: string, input: MarkAsPaidInput) {
@@ -344,7 +429,7 @@ export async function deleteInvoice(workspaceId: string, invoiceId: string) {
     await guardedUpdate(invoice.id, invoice.status, { deletedAt: new Date() });
 }
 
-export async function getPublicInvcoice(token: string) {
+export async function getPublicInvoice(token: string) {
     const invoice = await prisma.invoice.findFirst({
         where: { publicToken: token, deletedAt: null },
         select: {

@@ -75,7 +75,7 @@ export async function refreshToken(token: string) {
 
     // Atomic rotate: only one concurrent request can win this update.
     const { count } = await prisma.refreshToken.updateMany({
-        where: { id: record.id, revoked: null },
+        where: { id: record.id, revokedAt: null },
         data: { revokedAt: new Date() }
     });
 
