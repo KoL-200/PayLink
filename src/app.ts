@@ -2,6 +2,7 @@ import express, { Express } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import { notFoundHandler, errorHandler } from './common/middleware/error-handler';
+import { globalLimiter } from './common/middleware/rate-limit';
 import { prisma } from './config/prisma';
 
 // auth
@@ -29,6 +30,8 @@ const app: Express = express();
 
 app.use(helmet());
 app.use(cors());
+app.set('trust proxy', 1);
+app.use(globalLimiter);
 app.use('/webhooks', bachsWebhookRouter);
 app.use(express.json({ limit: '100kb' }));
 
