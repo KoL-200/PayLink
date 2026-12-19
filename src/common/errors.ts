@@ -63,6 +63,6 @@ export class ConflictError extends AppError {
 
 export class TooManyRequestsError extends AppError {
     constructor(message = 'Too many requests, please try again later') {
-        super(420, message, 'RATE_LIMITED');
+        super(429, message, 'RATE_LIMITED');
     }
 }
