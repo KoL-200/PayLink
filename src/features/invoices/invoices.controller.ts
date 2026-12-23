@@ -29,6 +29,11 @@ export async function send(req: Request, res: Response) {
     res.json({ success: true, data });
 }
 
+export async function resendEmail(req: Request, res: Response) {
+    const data = await service.resendInvoiceEmail(req.workspace!.id, getParam(req, 'invoiceId'));
+    res.json({ success: true, data });
+}
+
 export async function startPayment(req: Request, res: Response) {
     const data = await service.startProviderPayment(req.workspace!.id, getParam(req, 'invoiceId'));
     res.json({ success: true, data });
