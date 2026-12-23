@@ -42,6 +42,14 @@ enum PaymentProvider {
     MANUAL
 }
 
+enum WebhookEventOutcome {
+    PAID
+    DUPLICATE
+    IGNORED
+    CONFLICT
+    FAILED
+}
+
 // MODEL
 model User {
     id            String            @id @default(cuid())
@@ -172,13 +180,16 @@ model Payment {
 }
 
 model WebhookEvent {
-    id        String          @id @default(cuid())
-    provider  PaymentProvider
-    eventId   String
-    eventType String
-    payload   Json
-    processed Boolean         @default(false)
-    createdAt DateTime        @default(now())
+    id            String               @id @default(cuid())
+    provider      PaymentProvider
+    eventId       String
+    eventType     String
+    payload       Json
+    processed     Boolean              @default(false)
+    outcome       WebhookEventOutcome?
+    outcomeDetail String?
+    processedAt   DateTime?
+    createdAt     DateTime             @default(now())
 
     @@unique([provider, eventId])
 }

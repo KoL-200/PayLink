@@ -28,7 +28,11 @@ async function bachsRequest<T>(path: string, init: RequestInit & { idempotencyKe
   };
   if (init.idempotencyKey) headers['Idempotency-Key'] = init.idempotencyKey;
 
-  const res = await fetch(`${env.BACHS_API_URL}${path}`, { ...init, headers });
+  const res = await fetch(`${env.BACHS_API_URL}${path}`, {
+    ...init,
+    headers,
+    signal: AbortSignal.timeout(env.BACHS_TIMEOUT_MS),
+  });
   const text = await res.text();
   let data: Json | null = null;
   if (text) {

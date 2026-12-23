@@ -172,7 +172,7 @@ export async function createInvoice(workspaceId: string, input: CreateInvoiceInp
             },
             include: invoiceInclude,
         });
-    });
+    }, { timeout: 15_000 });
     return withInvoiceUrl(invoice);
 }
 
@@ -253,14 +253,9 @@ export async function sendInvoice(workspaceId: string, invoiceId: string) {
     const invoice = await findInvoice(workspaceId, invoiceId);
 
     if (invoice.status !== 'DRAFT') {
-        // Recovery/idempotency path: if already sent, allow re-queueing email when eligible.
+        // Idempotent no-op: sending an already-sent/open invoice does not re-email.
+        // Use the explicit resend action when a customer needs another copy.
         if (['SENT', 'PENDING'].includes(invoice.status)) {
-            const shouldQueueNow =
-                !!invoice.customer?.email &&
-                (invoice.paymentMethod === 'BANK_TRANSFER' ||
-                    (invoice.paymentMethod === 'PROVIDER' && !!invoice.paymentLink));
-
-            if (shouldQueueNow) await queueInvoiceSentEmail(invoice.id);
             return invoice;
         }
         throw new ConflictError('Only draft invoices can be sent');
@@ -302,6 +297,23 @@ export async function sendInvoice(workspaceId: string, invoiceId: string) {
     return sent;
 }
 
+export async function resendInvoiceEmail(workspaceId: string, invoiceId: string) {
+    const invoice = await findInvoice(workspaceId, invoiceId);
+
+    if (invoice.status !== 'SENT' && invoice.status !== 'PENDING') {
+        throw new ConflictError('Only open invoices can be emailed');
+    }
+    if (!invoice.customer?.email) {
+        throw new BadRequestError('This invoice has no customer email');
+    }
+    if (invoice.paymentMethod === 'PROVIDER' && !invoice.paymentLink) {
+        throw new ConflictError('Start the payment first so the email has a pay link');
+    }
+
+    await queueInvoiceSentEmail(invoice.id);
+    return { queued: true };
+}
+
 export async function startProviderPayment(workspaceId: string, invoiceId: string) {
     const invoice = await findInvoice(workspaceId, invoiceId);
 
@@ -314,19 +326,16 @@ export async function startProviderPayment(workspaceId: string, invoiceId: strin
 
     // Reuse existing checkout link when one was already created for this invoice.
     if (invoice.provider === 'BACHS' && invoice.providerRef && invoice.paymentLink) {
-        let current = invoice;
         if (invoice.status === 'DRAFT') {
             await guardedUpdate(invoice.id, 'DRAFT', {
                 status: 'SENT',
                 publicToken: invoice.publicToken ?? crypto.randomBytes(16).toString('base64url'),
             });
-            current = await findInvoice(workspaceId, invoiceId);
+            return findInvoice(workspaceId, invoiceId);
         }
 
-        if (current.customer?.email && ['SENT', 'PENDING'].includes(current.status)) {
-            await queueInvoiceSentEmail(current.id);
-        }
-        return current;
+        // Already open with a link: no-op. Use the explicit resend action to re-email.
+        return invoice;
     }
 
     const publicToken = invoice.publicToken ?? crypto.randomBytes(16).toString('base64url');
@@ -335,7 +344,7 @@ export async function startProviderPayment(workspaceId: string, invoiceId: strin
     const session = await createCheckoutSession({
         amount: String(invoice.amount),
         currency: invoice.currency,
-        reference: invoice.number,
+        reference: invoice.id,
         ...(invoice.customer?.email
             ? { customer: { email: invoice.customer.email, ...(invoice.customer.name ? { name: invoice.customer.name } : {}) } }
             : {}),

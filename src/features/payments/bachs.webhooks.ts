@@ -1,8 +1,9 @@
 import crypto from 'crypto';
+import { Prisma } from '../../src/generated/prisma/client';
 import { env } from '../../config/env';
 import { prisma } from '../../config/prisma';
 import { BadRequestError, UnauthorizedError } from '../../common/errors';
-import { amountsEqual } from '../../common/utils/money';
+import { amountAtLeast, amountsEqual } from '../../common/utils/money';
 
 type BachsEvent = {
   id: string;
@@ -12,6 +13,32 @@ type BachsEvent = {
   account?: string;
   data?: Record<string, unknown>;
 };
+
+type PaymentOutcome = 'PAID' | 'IGNORED' | 'CONFLICT';
+type HandledResult = {
+  duplicate: boolean;
+  outcome: PaymentOutcome | 'DUPLICATE';
+  detail: string | null;
+};
+type ProcessingResult = { outcome: PaymentOutcome; detail: string | null };
+
+function ignored(detail: string): ProcessingResult {
+  return { outcome: 'IGNORED', detail };
+}
+
+function readString(value: unknown): string | undefined {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return undefined;
+}
+
+function errorDetail(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  return `PROCESSING_ERROR:${message}`.slice(0, 1000);
+}
 
 function timingSafeEqualHex(a: string, b: string) {
   const aBuf = Buffer.from(a, 'hex');
@@ -63,7 +90,7 @@ export async function handleBachsWebhook(rawBody: Buffer, headers: Record<string
 
   const record = await prisma.webhookEvent.upsert({
     where: { provider_eventId: { provider: 'BACHS', eventId: event.id } },
-    update: { eventType: event.type, payload: event as unknown as object },
+    update: {},
     create: {
       provider: 'BACHS',
       eventId: event.id,
@@ -74,81 +101,126 @@ export async function handleBachsWebhook(rawBody: Buffer, headers: Record<string
   });
   if (record.processed) return { received: true, duplicate: true };
 
-  // Claim event for processing; concurrent deliveries will no-op if already claimed/processed.
-  const claim = await prisma.webhookEvent.updateMany({
-    where: { id: record.id, processed: false },
-    data: { processed: true },
-  });
-  if (claim.count === 0) return { received: true, duplicate: true };
-
+  const storedEvent = record.payload as unknown as BachsEvent;
+  let result: HandledResult;
   try {
-    if (event.type === 'collection.succeeded' || event.type === 'checkout.completed') {
-      await handlePaymentSuccess(event);
-    }
+    // Claiming the event and applying the payment share one transaction. A crash
+    // rolls both back, leaving the event available for Bachs to retry.
+    result = await prisma.$transaction(async (tx): Promise<HandledResult> => {
+      const claim = await tx.webhookEvent.updateMany({
+        where: { id: record.id, processed: false },
+        data: { processed: true },
+      },);
+      if (claim.count === 0) {
+        return { duplicate: true, outcome: 'DUPLICATE', detail: null };
+      }
+
+      const processing: ProcessingResult =
+        storedEvent.type === 'collection.succeeded' || storedEvent.type === 'checkout.completed'
+          ? await applyProviderPayment(tx, storedEvent)
+          : ignored(`UNSUPPORTED_EVENT_TYPE:${storedEvent.type}`);
+
+      await tx.webhookEvent.update({
+        where: { id: record.id },
+        data: {
+          processed: true,
+          outcome: processing.outcome,
+          outcomeDetail: processing.detail,
+          processedAt: new Date(),
+        },
+      });
+
+      return { duplicate: false, outcome: processing.outcome, detail: processing.detail };
+    });
   } catch (err) {
-    // Allow retry for failed processing; handler logic should remain idempotent.
+    // The transaction already rolled back the claim. Record why this attempt failed
+    // for the audit trail, but keep processed=false so the next delivery can retry.
     await prisma.webhookEvent.update({
       where: { id: record.id },
-      data: { processed: false },
+      data: { processed: false, outcome: 'FAILED', outcomeDetail: errorDetail(err) },
     }).catch(() => undefined);
     throw err;
   }
 
-  return { received: true };
+  return {
+    received: true,
+    duplicate: result.duplicate,
+    outcome: result.outcome,
+    ...(result.detail ? { detail: result.detail } : {}),
+  };
 }
 
-async function handlePaymentSuccess(event: BachsEvent) {
+async function applyProviderPayment(tx: Prisma.TransactionClient, event: BachsEvent): Promise<ProcessingResult> {
   const data = event.data ?? {};
-  const checkoutId = typeof data.checkout_id === 'string' ? data.checkout_id : undefined;
-  const reference = typeof data.reference === 'string' ? data.reference : undefined;
-  const amount = typeof data.amount === 'string' ? data.amount : undefined;
-  const currency = typeof data.currency === 'string' ? data.currency : undefined;
-  const status = typeof data.status === 'string' ? data.status : undefined;
+  const checkoutId = readString(data.checkout_id);
+  const reference = readString(data.reference);
+  const chargeId = readString(data.charge_id);
+  const amount = readString(data.amount);
+  const currency = readString(data.currency);
+  const status = readString(data.status);
 
-  // collection.succeeded can be SUCCEEDED/ACCEPTED/OVERPAID; checkout.completed is completion.
-  if (event.type === 'collection.succeeded' && status && !['SUCCEEDED', 'ACCEPTED', 'OVERPAID'].includes(status)) {
-    return;
+  // A terminal success event must carry the money facts. Without them the service
+  // would mark an invoice paid using amounts copied from its own database.
+  if (!amount) return ignored('MISSING_AMOUNT');
+  if (!currency) return ignored('MISSING_CURRENCY');
+
+  if (event.type === 'collection.succeeded' && status &&
+    !['SUCCEEDED', 'ACCEPTED', 'OVERPAID'].includes(status.toUpperCase())) {
+    return ignored(`UNSUPPORTED_STATUS:${status}`);
   }
 
-  const invoice = await prisma.invoice.findFirst({
-    where: {
-      deletedAt: null,
-      OR: [
-        ...(checkoutId ? [{ provider: 'BACHS' as const, providerRef: checkoutId }] : []),
-        ...(reference ? [{ number: reference }] : []),
-      ],
-    },
-  });
-  if (!invoice) return;
+  const metadata = typeof data.metadata === 'object' && data.metadata !== null && !Array.isArray(data.metadata)
+    ? data.metadata as Record<string, unknown>
+    : {};
+  const metadataInvoiceId = readString(metadata.invoiceId);
 
-  if (invoice.status === 'PAID' || invoice.status === 'CANCELLED') return;
-  if (amount && !amountsEqual(String(invoice.amount), amount)) return;
-  if (currency && invoice.currency !== currency) return;
+  // Only globally unique identifiers are safe here. Invoice numbers are unique per
+  // workspace, so they must never be used to match a webhook to an invoice.
+  const matchers: { id?: string; provider?: 'BACHS'; providerRef?: string }[] = [];
+  if (checkoutId) matchers.push({ provider: 'BACHS', providerRef: checkoutId });
+  if (reference) matchers.push({ id: reference });
+  if (metadataInvoiceId) matchers.push({ id: metadataInvoiceId });
+  if (matchers.length === 0) return ignored('NO_INVOICE_IDENTIFIER');
+
+  const invoice = await tx.invoice.findFirst({
+    where: { deletedAt: null, OR: matchers },
+  });
+  if (!invoice) return ignored('UNKNOWN_INVOICE');
+  if (invoice.status === 'PAID' || invoice.status === 'CANCELLED') return ignored(`INVOICE_${invoice.status}`);
+
+  const paidCurrency = currency.toUpperCase();
+  if (invoice.currency.toUpperCase() !== paidCurrency) return ignored(`CURRENCY_MISMATCH:${currency}`);
+
+  const invoiceAmount = String(invoice.amount);
+  const amountOk = status?.toUpperCase() === 'OVERPAID'
+    ? amountAtLeast(amount, invoiceAmount)
+    : amountsEqual(amount, invoiceAmount);
+  if (!amountOk) return ignored(`AMOUNT_MISMATCH:${amount}`);
+
+  // Only provider-issued identifiers are safe as a payment key. data.reference is
+  // a human-readable invoice number on legacy checkouts and must not be used here.
+  const providerRef = chargeId || checkoutId || event.id;
+  const existing = await tx.payment.findUnique({
+    where: { provider_providerRef: { provider: 'BACHS', providerRef } },
+  });
+  if (existing && existing.invoiceId !== invoice.id) {
+    return { outcome: 'CONFLICT', detail: `PAYMENT_REF_OWNED_BY:${existing.invoiceId}` };
+  }
 
   const paidAt = new Date();
-  const providerRef = (typeof data.charge_id === 'string' && data.charge_id) || checkoutId || reference || event.id;
+  const { count } = await tx.invoice.updateMany({
+    where: { id: invoice.id, deletedAt: null, status: { in: ['DRAFT', 'SENT', 'PENDING', 'FAILED'] } },
+    data: { status: 'PAID', paidAt, provider: 'BACHS', providerRef: checkoutId ?? invoice.providerRef },
+  });
+  if (count === 0) return ignored('INVOICE_STATUS_CHANGED');
 
-  await prisma.$transaction(async (tx) => {
-    const { count } = await tx.invoice.updateMany({
-      where: { id: invoice.id, deletedAt: null, status: { in: ['DRAFT', 'SENT', 'PENDING', 'FAILED'] } },
-      data: { status: 'PAID', paidAt, provider: 'BACHS', providerRef: checkoutId ?? invoice.providerRef },
-    });
-    if (count === 0) return;
-
-    await tx.payment.upsert({
-      where: { provider_providerRef: { provider: 'BACHS', providerRef } },
-      update: {
+  // Create-only: an existing payment is never rewritten, least of all its invoiceId.
+  if (!existing) {
+    await tx.payment.create({
+      data: {
         invoiceId: invoice.id,
-        amount: invoice.amount,
-        currency: invoice.currency,
-        status: 'SUCCESS',
-        paidAt,
-        rawPayload: event as unknown as object,
-      },
-      create: {
-        invoiceId: invoice.id,
-        amount: invoice.amount,
-        currency: invoice.currency,
+        amount,
+        currency: paidCurrency,
         status: 'SUCCESS',
         provider: 'BACHS',
         providerRef,
@@ -156,5 +228,7 @@ async function handlePaymentSuccess(event: BachsEvent) {
         rawPayload: event as unknown as object,
       },
     });
-  });
+  }
+
+  return { outcome: 'PAID', detail: null };
 }
