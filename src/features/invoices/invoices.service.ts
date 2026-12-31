@@ -1,4 +1,4 @@
-import type { Prisma, InvoiceStatus } from '../../src/generated/prisma/client';
+﻿import type { Prisma, InvoiceStatus } from '../../src/generated/prisma/client';
 import { prisma } from '../../config/prisma';
 import { BadRequestError, ConflictError, NotFoundError } from '../../common/errors';
 import type {
@@ -10,7 +10,7 @@ import type {
 
 import crypto from 'crypto';
 import { env } from '../../config/env';
-import { createCheckoutSession } from '../payments/bachs.client';
+import { createCheckoutSession, isExpiredBachsCheckoutStatus, isPaidBachsCheckoutStatus } from '../payments/bachs.client';
 import { emailQueue } from '../../jobs/queues';
 
 async function queueInvoiceSentEmail(invoiceId: string) {
@@ -48,10 +48,10 @@ async function queueInvoiceSentEmail(invoiceId: string) {
 
 const TRANSITIONS: Record<InvoiceStatus, InvoiceStatus[]> = {
     DRAFT: ['SENT', 'CANCELLED'],
-    SENT: ['PAID', 'CANCELLED'],
-    PENDING: ['PAID', 'CANCELLED'],
-    FAILED: ['CANCELLED'],
-    EXPIRED: ['CANCELLED'],
+    SENT: ['PENDING', 'PAID', 'FAILED', 'EXPIRED', 'CANCELLED'],
+    PENDING: ['PAID', 'FAILED', 'EXPIRED', 'CANCELLED'],
+    FAILED: ['SENT', 'CANCELLED'],
+    EXPIRED: ['SENT', 'CANCELLED'],
     PAID: [],
     CANCELLED: [],
 };
@@ -314,7 +314,7 @@ export async function resendInvoiceEmail(workspaceId: string, invoiceId: string)
     return { queued: true };
 }
 
-export async function startProviderPayment(workspaceId: string, invoiceId: string) {
+export async function startProviderPayment(workspaceId: string, invoiceId: string, actorId?: string) {
     const invoice = await findInvoice(workspaceId, invoiceId);
 
     if (invoice.paymentMethod !== 'PROVIDER') {
@@ -335,12 +335,15 @@ export async function startProviderPayment(workspaceId: string, invoiceId: strin
         }
 
         // Already open with a link: no-op. Use the explicit resend action to re-email.
-        return invoice;
+        if (['SENT', 'PENDING'].includes(invoice.status)) return invoice;
+
+        // EXPIRED/FAILED: fall through to create a fresh checkout below.
     }
 
     const publicToken = invoice.publicToken ?? crypto.randomBytes(16).toString('base64url');
     const invoiceUrl = buildInvoiceUrl(publicToken);
 
+    const attempt = Date.now();
     const session = await createCheckoutSession({
         amount: String(invoice.amount),
         currency: invoice.currency,
@@ -355,7 +358,7 @@ export async function startProviderPayment(workspaceId: string, invoiceId: strin
         },
         successUrl: `${invoiceUrl}?payment=success`,
         cancelUrl: `${invoiceUrl}?payment=cancelled`,
-        idempotencyKey: `invoice-${invoice.id}-checkout`,
+        idempotencyKey: `invoice-${invoice.id}-checkout-${attempt}`,
     });
 
     const { count } = await prisma.invoice.updateMany({
@@ -363,7 +366,7 @@ export async function startProviderPayment(workspaceId: string, invoiceId: strin
             id: invoice.id,
             workspaceId,
             deletedAt: null,
-            status: { in: ['DRAFT', 'SENT', 'PENDING', 'FAILED'] },
+            status: { in: ['DRAFT', 'SENT', 'PENDING', 'FAILED', 'EXPIRED'] },
         },
         data: {
             provider: 'BACHS',
@@ -385,7 +388,7 @@ export async function startProviderPayment(workspaceId: string, invoiceId: strin
     return updated;
 }
 
-export async function markAsPaid(workspaceId: string, invoiceId: string, input: MarkAsPaidInput) {
+export async function markAsPaid(workspaceId: string, invoiceId: string, input: MarkAsPaidInput, actorId?: string) {
     const invoice = await findInvoice(workspaceId, invoiceId);
 
     if (invoice.paymentMethod !== 'BANK_TRANSFER') {
@@ -415,16 +418,44 @@ export async function markAsPaid(workspaceId: string, invoiceId: string, input: 
                 paidAt
             },
         });
+
+        await tx.auditLog.create({
+            data: {
+                workspaceId,
+                actorId: actorId ?? null,
+                action: 'invoice.marked_paid',
+                entityType: 'Invoice',
+                entityId: invoice.id,
+                metadata: { source: 'manual', previousStatus: invoice.status, nextStatus: 'PAID', note: input.note ?? null } as Prisma.InputJsonValue,
+            },
+        });
     });
 
     return findInvoice(workspaceId, invoiceId);
 }
 
-export async function cancelInvoice(workspaceId: string, invoiceId: string) {
+export async function cancelInvoice(workspaceId: string, invoiceId: string, actorId?: string) {
     const invoice = await findInvoice(workspaceId, invoiceId);
     assertCanTransition(invoice.status, 'CANCELLED');
 
-    await guardedUpdate(invoice.id, invoice.status, { status: 'CANCELLED' });
+    await prisma.$transaction(async (tx) => {
+        const { count } = await tx.invoice.updateMany({
+            where: { id: invoice.id, status: invoice.status, deletedAt: null },
+            data: { status: 'CANCELLED' },
+        });
+        if (count === 0) throw new ConflictError('Invoice was changed by another request. Please retry.');
+
+        await tx.auditLog.create({
+            data: {
+                workspaceId,
+                actorId: actorId ?? null,
+                action: 'invoice.cancelled',
+                entityType: 'Invoice',
+                entityId: invoice.id,
+                metadata: { previousStatus: invoice.status, nextStatus: 'CANCELLED' } as Prisma.InputJsonValue,
+            },
+        });
+    });
     return findInvoice(workspaceId, invoiceId);
 }
 

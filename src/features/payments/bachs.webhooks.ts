@@ -1,9 +1,9 @@
-import crypto from 'crypto';
+﻿import crypto from 'crypto';
 import { Prisma } from '../../src/generated/prisma/client';
 import { env } from '../../config/env';
 import { prisma } from '../../config/prisma';
 import { BadRequestError, UnauthorizedError } from '../../common/errors';
-import { amountAtLeast, amountsEqual } from '../../common/utils/money';
+import { readBachsEventFields, settleProviderPayment, ignored, type SettlementResult } from './payments.settlement';
 
 type BachsEvent = {
   id: string;
@@ -20,11 +20,6 @@ type HandledResult = {
   outcome: PaymentOutcome | 'DUPLICATE';
   detail: string | null;
 };
-type ProcessingResult = { outcome: PaymentOutcome; detail: string | null };
-
-function ignored(detail: string): ProcessingResult {
-  return { outcome: 'IGNORED', detail };
-}
 
 function readString(value: unknown): string | undefined {
   if (typeof value === 'string') {
@@ -104,21 +99,16 @@ export async function handleBachsWebhook(rawBody: Buffer, headers: Record<string
   const storedEvent = record.payload as unknown as BachsEvent;
   let result: HandledResult;
   try {
-    // Claiming the event and applying the payment share one transaction. A crash
-    // rolls both back, leaving the event available for Bachs to retry.
     result = await prisma.$transaction(async (tx): Promise<HandledResult> => {
       const claim = await tx.webhookEvent.updateMany({
         where: { id: record.id, processed: false },
         data: { processed: true },
-      },);
+      });
       if (claim.count === 0) {
         return { duplicate: true, outcome: 'DUPLICATE', detail: null };
       }
 
-      const processing: ProcessingResult =
-        storedEvent.type === 'collection.succeeded' || storedEvent.type === 'checkout.completed'
-          ? await applyProviderPayment(tx, storedEvent)
-          : ignored(`UNSUPPORTED_EVENT_TYPE:${storedEvent.type}`);
+      const processing = await processBachsEvent(tx, storedEvent);
 
       await tx.webhookEvent.update({
         where: { id: record.id },
@@ -133,8 +123,6 @@ export async function handleBachsWebhook(rawBody: Buffer, headers: Record<string
       return { duplicate: false, outcome: processing.outcome, detail: processing.detail };
     });
   } catch (err) {
-    // The transaction already rolled back the claim. Record why this attempt failed
-    // for the audit trail, but keep processed=false so the next delivery can retry.
     await prisma.webhookEvent.update({
       where: { id: record.id },
       data: { processed: false, outcome: 'FAILED', outcomeDetail: errorDetail(err) },
@@ -150,85 +138,125 @@ export async function handleBachsWebhook(rawBody: Buffer, headers: Record<string
   };
 }
 
-async function applyProviderPayment(tx: Prisma.TransactionClient, event: BachsEvent): Promise<ProcessingResult> {
+async function processBachsEvent(tx: Prisma.TransactionClient, event: BachsEvent): Promise<SettlementResult> {
+  if (event.type === 'collection.succeeded' || event.type === 'checkout.completed') {
+    return settleProviderPayment(tx, {
+      provider: 'BACHS',
+      eventType: event.type,
+      eventId: event.id,
+      ...readBachsEventFields(event),
+      rawPayload: event as unknown as object,
+    });
+  }
+
+  if (event.type === 'checkout.expired') {
+    return handleCheckoutExpired(tx, event);
+  }
+
+  if (event.type === 'collection.failed' || event.type === 'collection.underpaid') {
+    return handleCollectionIssue(tx, event);
+  }
+
+  return ignored(`UNSUPPORTED_EVENT_TYPE:${event.type}`);
+}
+
+async function handleCheckoutExpired(tx: Prisma.TransactionClient, event: BachsEvent): Promise<SettlementResult> {
+  const data = event.data ?? {};
+  const checkoutId = readString(data.checkout_id);
+  if (!checkoutId) return ignored('MISSING_CHECKOUT_ID');
+
+  const invoice = await tx.invoice.findFirst({
+    where: { deletedAt: null, provider: 'BACHS', providerRef: checkoutId },
+  });
+  if (!invoice) return ignored('UNKNOWN_INVOICE');
+  if (invoice.status === 'PAID' || invoice.status === 'CANCELLED') return ignored(`INVOICE_${invoice.status}`);
+  if (!['SENT', 'PENDING', 'FAILED'].includes(invoice.status)) return ignored(`INVOICE_STATUS_${invoice.status}`);
+
+  const { count } = await tx.invoice.updateMany({
+    where: { id: invoice.id, deletedAt: null, status: { in: ['SENT', 'PENDING', 'FAILED'] } },
+    data: { status: 'EXPIRED' },
+  });
+  if (count === 0) return ignored('INVOICE_STATUS_CHANGED');
+
+  await tx.auditLog.create({
+    data: {
+      workspaceId: invoice.workspaceId,
+      actorId: null,
+      action: 'invoice.expired',
+      entityType: 'Invoice',
+      entityId: invoice.id,
+      metadata: {
+        source: 'webhook',
+        provider: 'BACHS',
+        eventType: event.type,
+        eventId: event.id,
+        checkoutId,
+        previousStatus: invoice.status,
+        nextStatus: 'EXPIRED',
+      } as Prisma.InputJsonValue,
+    },
+  });
+
+  return { outcome: 'IGNORED', detail: 'CHECKOUT_EXPIRED' };
+}
+
+async function handleCollectionIssue(tx: Prisma.TransactionClient, event: BachsEvent): Promise<SettlementResult> {
   const data = event.data ?? {};
   const checkoutId = readString(data.checkout_id);
   const reference = readString(data.reference);
-  const chargeId = readString(data.charge_id);
-  const amount = readString(data.amount);
-  const currency = readString(data.currency);
-  const status = readString(data.status);
-
-  // A terminal success event must carry the money facts. Without them the service
-  // would mark an invoice paid using amounts copied from its own database.
-  if (!amount) return ignored('MISSING_AMOUNT');
-  if (!currency) return ignored('MISSING_CURRENCY');
-
-  if (event.type === 'collection.succeeded' && status &&
-    !['SUCCEEDED', 'ACCEPTED', 'OVERPAID'].includes(status.toUpperCase())) {
-    return ignored(`UNSUPPORTED_STATUS:${status}`);
-  }
-
   const metadata = typeof data.metadata === 'object' && data.metadata !== null && !Array.isArray(data.metadata)
-    ? data.metadata as Record<string, unknown>
+    ? (data.metadata as Record<string, unknown>)
     : {};
   const metadataInvoiceId = readString(metadata.invoiceId);
 
-  // Only globally unique identifiers are safe here. Invoice numbers are unique per
-  // workspace, so they must never be used to match a webhook to an invoice.
-  const matchers: { id?: string; provider?: 'BACHS'; providerRef?: string }[] = [];
+  const matchers: Array<{ id?: string; provider?: 'BACHS'; providerRef?: string }> = [];
   if (checkoutId) matchers.push({ provider: 'BACHS', providerRef: checkoutId });
   if (reference) matchers.push({ id: reference });
   if (metadataInvoiceId) matchers.push({ id: metadataInvoiceId });
   if (matchers.length === 0) return ignored('NO_INVOICE_IDENTIFIER');
 
-  const invoice = await tx.invoice.findFirst({
-    where: { deletedAt: null, OR: matchers },
-  });
+  const invoice = await tx.invoice.findFirst({ where: { deletedAt: null, OR: matchers } });
   if (!invoice) return ignored('UNKNOWN_INVOICE');
   if (invoice.status === 'PAID' || invoice.status === 'CANCELLED') return ignored(`INVOICE_${invoice.status}`);
 
-  const paidCurrency = currency.toUpperCase();
-  if (invoice.currency.toUpperCase() !== paidCurrency) return ignored(`CURRENCY_MISMATCH:${currency}`);
-
-  const invoiceAmount = String(invoice.amount);
-  const amountOk = status?.toUpperCase() === 'OVERPAID'
-    ? amountAtLeast(amount, invoiceAmount)
-    : amountsEqual(amount, invoiceAmount);
-  if (!amountOk) return ignored(`AMOUNT_MISMATCH:${amount}`);
-
-  // Only provider-issued identifiers are safe as a payment key. data.reference is
-  // a human-readable invoice number on legacy checkouts and must not be used here.
-  const providerRef = chargeId || checkoutId || event.id;
-  const existing = await tx.payment.findUnique({
-    where: { provider_providerRef: { provider: 'BACHS', providerRef } },
-  });
-  if (existing && existing.invoiceId !== invoice.id) {
-    return { outcome: 'CONFLICT', detail: `PAYMENT_REF_OWNED_BY:${existing.invoiceId}` };
-  }
-
-  const paidAt = new Date();
-  const { count } = await tx.invoice.updateMany({
-    where: { id: invoice.id, deletedAt: null, status: { in: ['DRAFT', 'SENT', 'PENDING', 'FAILED'] } },
-    data: { status: 'PAID', paidAt, provider: 'BACHS', providerRef: checkoutId ?? invoice.providerRef },
-  });
-  if (count === 0) return ignored('INVOICE_STATUS_CHANGED');
-
-  // Create-only: an existing payment is never rewritten, least of all its invoiceId.
-  if (!existing) {
-    await tx.payment.create({
+  // Do not auto-fail/mark underpaid as paid. Record for operator visibility.
+  if (event.type === 'collection.failed' && ['SENT', 'PENDING'].includes(invoice.status)) {
+    await tx.invoice.updateMany({
+      where: { id: invoice.id, deletedAt: null, status: { in: ['SENT', 'PENDING'] } },
+      data: { status: 'FAILED' },
+    });
+    await tx.auditLog.create({
       data: {
-        invoiceId: invoice.id,
-        amount,
-        currency: paidCurrency,
-        status: 'SUCCESS',
-        provider: 'BACHS',
-        providerRef,
-        paidAt,
-        rawPayload: event as unknown as object,
+        workspaceId: invoice.workspaceId,
+        actorId: null,
+        action: 'invoice.payment_failed',
+        entityType: 'Invoice',
+        entityId: invoice.id,
+        metadata: {
+          source: 'webhook', provider: 'BACHS', eventType: event.type, eventId: event.id,
+          checkoutId: checkoutId ?? null, previousStatus: invoice.status, nextStatus: 'FAILED',
+          amount: readString(data.amount) ?? null, currency: readString(data.currency) ?? null,
+        } as Prisma.InputJsonValue,
       },
     });
+    return { outcome: 'IGNORED', detail: 'COLLECTION_FAILED' };
   }
 
-  return { outcome: 'PAID', detail: null };
+  await tx.auditLog.create({
+    data: {
+      workspaceId: invoice.workspaceId,
+      actorId: null,
+      action: 'invoice.payment_issue',
+      entityType: 'Invoice',
+      entityId: invoice.id,
+      metadata: {
+        source: 'webhook', provider: 'BACHS', eventType: event.type, eventId: event.id,
+        checkoutId: checkoutId ?? null, invoiceStatus: invoice.status,
+        amount: readString(data.amount) ?? null, currency: readString(data.currency) ?? null,
+        status: readString(data.status) ?? null,
+      } as Prisma.InputJsonValue,
+    },
+  });
+
+  return { outcome: 'IGNORED', detail: event.type === 'collection.underpaid' ? 'COLLECTION_UNDERPAID' : 'COLLECTION_ISSUE' };
 }

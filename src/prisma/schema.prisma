@@ -82,6 +82,7 @@ model Workspace {
     bankAccounts   BankAccount[]
     invoices       Invoice[]
     invoiceCounter Int               @default(0)
+    auditLogs      AuditLog[]
     createdAt      DateTime          @default(now())
     updatedAt      DateTime          @updatedAt
 }
@@ -192,4 +193,20 @@ model WebhookEvent {
     createdAt     DateTime             @default(now())
 
     @@unique([provider, eventId])
+}
+
+model AuditLog {
+    id          String   @id @default(cuid())
+    workspaceId String
+    workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+    actorId     String? // user id, null for system/webhook/sweep
+    action      String
+    entityType  String
+    entityId    String
+    metadata    Json?
+    createdAt   DateTime @default(now())
+
+    @@index([workspaceId, createdAt])
+    @@index([entityType, entityId])
+    @@index([actorId])
 }

@@ -1,4 +1,4 @@
-import { env } from '../../config/env';
+﻿import { env } from '../../config/env';
 import { BadRequestError } from '../../common/errors';
 
 type Json = Record<string, unknown>;
@@ -87,4 +87,23 @@ export async function createCheckoutSession(input: {
     body: JSON.stringify(body),
     idempotencyKey: input.idempotencyKey,
   });
+}
+
+export async function getCheckoutSession(checkoutId: string): Promise<BachsCheckoutSession> {
+  return bachsRequest<BachsCheckoutSession>(`/v1/checkout-sessions/${encodeURIComponent(checkoutId)}`, {
+    method: 'GET',
+  });
+}
+
+export function isTerminalBachsCheckoutStatus(status: string | undefined): boolean {
+  const s = (status ?? '').toLowerCase();
+  return ['completed', 'expired', 'cancelled', 'canceled', 'failed'].includes(s);
+}
+
+export function isPaidBachsCheckoutStatus(status: string | undefined): boolean {
+  return (status ?? '').toLowerCase() === 'completed';
+}
+
+export function isExpiredBachsCheckoutStatus(status: string | undefined): boolean {
+  return (status ?? '').toLowerCase() === 'expired';
 }
