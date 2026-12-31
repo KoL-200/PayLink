@@ -1,4 +1,4 @@
-import { Request, Response } from 'express';
+﻿import { Request, Response } from 'express';
 import { getParam } from '../../common/utils/params';
 import * as service from './invoices.service';
 import type { ListInvoicesQuery } from './invoices.validation';
@@ -35,17 +35,17 @@ export async function resendEmail(req: Request, res: Response) {
 }
 
 export async function startPayment(req: Request, res: Response) {
-    const data = await service.startProviderPayment(req.workspace!.id, getParam(req, 'invoiceId'));
+    const data = await service.startProviderPayment(req.workspace!.id, getParam(req, 'invoiceId'), req.user?.id);
     res.json({ success: true, data });
 }
 
 export async function markAsPaid(req: Request, res: Response) {
-    const data = await service.markAsPaid(req.workspace!.id, getParam(req, 'invoiceId'), req.body);
+    const data = await service.markAsPaid(req.workspace!.id, getParam(req, 'invoiceId'), req.body, req.user?.id);
     res.json({ success: true, data });
 }
 
 export async function cancel(req: Request, res: Response) {
-    const data = await service.cancelInvoice(req.workspace!.id, getParam(req, 'invoiceId'));
+    const data = await service.cancelInvoice(req.workspace!.id, getParam(req, 'invoiceId'), req.user?.id);
     res.json({ success: true, data });
 }
 

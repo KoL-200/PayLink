@@ -493,3 +493,64 @@ describe('bachs webhook: conflicts and crashes', () => {
         await expectOutcome(event.id, 'PAID', null);
     });
 });
+describe('bachs webhook: expiry and failure events', () => {
+    it('marks a sent provider invoice expired on checkout.expired for the current checkout', async () => {
+        const { invoice, checkoutId } = await sentProviderInvoice();
+        const event = {
+            id: uniqueRef('evt'),
+            type: 'checkout.expired',
+            data: { checkout_id: checkoutId, reference: invoice.id, amount: '1000', currency: 'NGN' },
+        };
+
+        const res = await webhook(event);
+        expect(res.status).toBe(200);
+        expect(await statusOf(invoice.id)).toBe('EXPIRED');
+        await expectOutcome(event.id, 'IGNORED', 'CHECKOUT_EXPIRED');
+    });
+
+    it('marks a sent provider invoice failed on collection.failed', async () => {
+        const { invoice, checkoutId } = await sentProviderInvoice();
+        const event = {
+            id: uniqueRef('evt'),
+            type: 'collection.failed',
+            data: { checkout_id: checkoutId, reference: invoice.id, amount: '1000', currency: 'NGN', status: 'FAILED' },
+        };
+
+        const res = await webhook(event);
+        expect(res.status).toBe(200);
+        expect(await statusOf(invoice.id)).toBe('FAILED');
+        await expectOutcome(event.id, 'IGNORED', 'COLLECTION_FAILED');
+    });
+});
+
+    it('records collection.underpaid as an issue without marking paid', async () => {
+        const { invoice, checkoutId } = await sentProviderInvoice(1000);
+        const event = {
+            id: uniqueRef('evt'),
+            type: 'collection.underpaid',
+            data: { checkout_id: checkoutId, reference: invoice.id, amount: '500', currency: 'NGN', status: 'UNDERPAID' },
+        };
+
+        const res = await webhook(event);
+        expect(res.status).toBe(200);
+        expect(await statusOf(invoice.id)).toBe('SENT');
+        expect(await paymentsOf(invoice.id)).toHaveLength(0);
+        await expectOutcome(event.id, 'IGNORED', 'COLLECTION_UNDERPAID');
+    });
+
+    it('ignores stale checkout events after checkout ref changes (recreated checkout)', async () => {
+        const { invoice } = await sentProviderInvoice();
+        const oldCheckout = 'chk_old_' + randomUUID();
+        const newCheckout = 'chk_new_' + randomUUID();
+        await prisma.invoice.update({
+            where: { id: invoice.id },
+            data: { providerRef: newCheckout, status: 'SENT' },
+        });
+
+        const stale = checkoutCompleted({ checkoutId: oldCheckout, invoiceId: invoice.id, amount: '1000', currency: 'NGN' });
+        const res = await webhook(stale);
+        expect(res.status).toBe(200);
+        expect(await statusOf(invoice.id)).toBe('SENT');
+        await expectOutcome(stale.id, 'IGNORED', 'STALE_CHECKOUT_REFERENCE');
+    });
+});

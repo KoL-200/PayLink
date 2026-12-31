@@ -1,14 +1,19 @@
-import app from './app';
+﻿import app from './app';
 import { env } from './config/env';
 import { prisma } from './config/prisma';
 import { startEmailWorker } from './jobs/email.worker';
-import { emailQueue } from './jobs/queues';
+import { startReconcileWorker } from './jobs/reconcile.worker';
+import { emailQueue, reconcileQueue, schedulePaymentReconciliation } from './jobs/queues';
 
 const server = app.listen(env.PORT, () => {
     console.log(`PayLink API running on port ${env.PORT} (${env.NODE_ENV})`);
 });
 
 const emailWorker = startEmailWorker();
+const reconcileWorker = startReconcileWorker();
+void schedulePaymentReconciliation().catch((err) => {
+    console.error('[reconcile schedule]', err instanceof Error ? err.message : err);
+});
 let shuttingDown = false;
 
 const shutdown = async (signal: string) => {
@@ -21,7 +26,9 @@ const shutdown = async (signal: string) => {
             server.close((err) => (err ? reject(err) : resolve()));
         });
         if (emailWorker) await emailWorker.close();
+        if (reconcileWorker) await reconcileWorker.close();
         if (emailQueue) await emailQueue.close();
+        if (reconcileQueue) await reconcileQueue.close();
         await prisma.$disconnect();
         process.exit(0);
     } catch (err) {

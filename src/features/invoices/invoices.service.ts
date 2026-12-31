@@ -314,7 +314,7 @@ export async function resendInvoiceEmail(workspaceId: string, invoiceId: string)
     return { queued: true };
 }
 
-export async function startProviderPayment(workspaceId: string, invoiceId: string) {
+export async function startProviderPayment(workspaceId: string, invoiceId: string, actorId?: string) {
     const invoice = await findInvoice(workspaceId, invoiceId);
 
     if (invoice.paymentMethod !== 'PROVIDER') {
@@ -388,7 +388,7 @@ export async function startProviderPayment(workspaceId: string, invoiceId: strin
     return updated;
 }
 
-export async function markAsPaid(workspaceId: string, invoiceId: string, input: MarkAsPaidInput) {
+export async function markAsPaid(workspaceId: string, invoiceId: string, input: MarkAsPaidInput, actorId?: string) {
     const invoice = await findInvoice(workspaceId, invoiceId);
 
     if (invoice.paymentMethod !== 'BANK_TRANSFER') {
@@ -422,7 +422,7 @@ export async function markAsPaid(workspaceId: string, invoiceId: string, input: 
         await tx.auditLog.create({
             data: {
                 workspaceId,
-                actorId: null,
+                actorId: actorId ?? null,
                 action: 'invoice.marked_paid',
                 entityType: 'Invoice',
                 entityId: invoice.id,
@@ -434,7 +434,7 @@ export async function markAsPaid(workspaceId: string, invoiceId: string, input: 
     return findInvoice(workspaceId, invoiceId);
 }
 
-export async function cancelInvoice(workspaceId: string, invoiceId: string) {
+export async function cancelInvoice(workspaceId: string, invoiceId: string, actorId?: string) {
     const invoice = await findInvoice(workspaceId, invoiceId);
     assertCanTransition(invoice.status, 'CANCELLED');
 
@@ -448,7 +448,7 @@ export async function cancelInvoice(workspaceId: string, invoiceId: string) {
         await tx.auditLog.create({
             data: {
                 workspaceId,
-                actorId: null,
+                actorId: actorId ?? null,
                 action: 'invoice.cancelled',
                 entityType: 'Invoice',
                 entityId: invoice.id,
